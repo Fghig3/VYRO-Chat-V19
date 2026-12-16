@@ -40,5 +40,6 @@ dependencies {
     implementation("androidx.compose.foundation:foundation")
     implementation("com.github.yalantis:ucrop:2.2.10")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("androidx.work:work-runtime:2.9.1")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

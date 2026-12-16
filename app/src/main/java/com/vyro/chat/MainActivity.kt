@@ -53,6 +53,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -555,43 +557,52 @@ private fun VIcon(
         }
     }
 
-    // رسم برداری مستقیم روی Canvas (بدون graphicsLayer و بدون بیت‌مپ) تا در هر تراکمی تیز بماند.
-    // ضخامت خط به پیکسل واقعی گرد می‌شود تا لبه‌ها محو نشوند.
-    androidx.compose.foundation.Canvas(Modifier.size(size)) {
-        val px = this.size.minDimension
-        val unit = px / 24f
-        val rawStroke = strokeWidth * unit
-        val strokePx = kotlin.math.round(rawStroke).coerceAtLeast(2f)
-        val strokeUnits = strokePx / unit
+    // مسیر آیکون از قبل به اندازه‌ی پیکسل واقعی بزرگ می‌شود و بدون هیچ تبدیل (scale) روی Canvas
+    // کشیده می‌شود. روی اندروید ۸ و قدیمی‌تر، کشیدن مسیر با scale باعث تاری می‌شد
+    // (مسیر با اندازه‌ی کوچک رسم و بعد بزرگ می‌شد).
+    Spacer(
+        Modifier
+            .size(size)
+            .drawWithCache {
+                val px = this.size.minDimension
+                val unit = px / 24f
+                val strokePx = kotlin.math.round(strokeWidth * unit).coerceAtLeast(2f)
 
-        val drawIcon: androidx.compose.ui.graphics.drawscope.DrawScope.() -> Unit = {
-            withTransform({ scale(unit, unit, Offset.Zero) }) {
-                paths.forEach { (spec, path) ->
-                    if (spec.mode == 1) drawPath(path, tint)
-                    if (spec.mode == 2) drawPath(path, tint.copy(alpha = 0.22f))
+                val sx = if (mirror) -unit else unit
+                val tx = if (mirror) px else 0f
 
-                    drawPath(
-                        path,
-                        tint,
-                        style = androidx.compose.ui.graphics.drawscope.Stroke(
-                            width = strokeUnits,
-                            cap = androidx.compose.ui.graphics.StrokeCap.Round,
-                            join = androidx.compose.ui.graphics.StrokeJoin.Round
-                        )
+                // ماتریس ستون‌به‌ستون: مقیاس (و در صورت آینه‌ای‌بودن، جابه‌جایی)
+                val matrix = androidx.compose.ui.graphics.Matrix(
+                    floatArrayOf(
+                        sx, 0f, 0f, 0f,
+                        0f, unit, 0f, 0f,
+                        0f, 0f, 1f, 0f,
+                        tx, 0f, 0f, 1f
                     )
+                )
+
+                val scaled = paths.map { (spec, path) ->
+                    spec to androidx.compose.ui.graphics.Path().apply {
+                        addPath(path)
+                        transform(matrix)
+                    }
+                }
+
+                val stroke = androidx.compose.ui.graphics.drawscope.Stroke(
+                    width = strokePx,
+                    cap = androidx.compose.ui.graphics.StrokeCap.Round,
+                    join = androidx.compose.ui.graphics.StrokeJoin.Round
+                )
+
+                onDrawBehind {
+                    scaled.forEach { (spec, path) ->
+                        if (spec.mode == 1) drawPath(path, tint)
+                        if (spec.mode == 2) drawPath(path, tint.copy(alpha = 0.22f))
+                        drawPath(path, tint, style = stroke)
+                    }
                 }
             }
-        }
-
-        if (mirror) {
-            val center = Offset(this.size.width / 2f, this.size.height / 2f)
-            withTransform({ scale(-1f, 1f, center) }) {
-                drawIcon()
-            }
-        } else {
-            drawIcon()
-        }
-    }
+    )
 }
 
 // ======================= ویس (ضبط و پخش) =======================
@@ -2217,7 +2228,8 @@ private val extraTranslations: Map<String, String> = mapOf(
     "بدون محدودیت باتری" to "No battery restrictions",
     "برای رسیدن مطمئن اعلان‌ها وقتی برنامه بسته است، محدودیت باتری را برای VYRO بردار." to "Remove the battery restriction for VYRO so notifications arrive reliably when the app is closed.",
     "اعلان ثابت اتصال" to "Connection notification",
-    "برای دریافت پیام‌ها یک اعلان ثابت و کم‌اهمیت نمایش داده می‌شود؛ از اینجا می‌توانی آن را پنهان کنی." to "A persistent low-priority notification is shown to receive messages; you can hide it from here."
+    "برای دریافت پیام‌ها یک اعلان ثابت و کم‌اهمیت نمایش داده می‌شود؛ از اینجا می‌توانی آن را پنهان کنی." to "A persistent low-priority notification is shown to receive messages; you can hide it from here.",
+    "وقتی برنامه بسته است، پیام‌های جدید حدوداً هر ۱۵ دقیقه یک‌بار (یا دیرتر، بسته به محدودیت باتری گوشی) بررسی می‌شوند." to "When the app is closed, new messages are checked about every 15 minutes (or later, depending on your phone’s battery limits)."
 )
 
 // متن‌هایی که عدد داخلشان است (مثلاً تعداد اعضا)
@@ -2329,11 +2341,13 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         AppState.appVisible = true
+        PushConnection.start(applicationContext)
         PresenceTracker.start()
     }
 
     override fun onStop() {
         AppState.appVisible = false
+        PushConnection.stop()
         PresenceTracker.stop()
         super.onStop()
     }
@@ -2360,11 +2374,6 @@ class MainActivity : ComponentActivity() {
         extractInviteToken(intent?.data)?.let { InviteLinks.pending = it }
         readOpenChat(intent)
 
-        // محتوا زیر نوار وضعیت و نوار دکمه‌های گوشی نمی‌رود
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
-        )
 
         setContent {
             MaterialTheme(
@@ -3146,7 +3155,8 @@ private fun HomeScreen(
                 modifier = Modifier
                     .width(125.dp)
                     .height(48.dp),
-                contentScale = ContentScale.Fit
+                contentScale = ContentScale.Fit,
+                
             )
 
             Spacer(Modifier.weight(1f))
@@ -8469,20 +8479,12 @@ private fun ChatSettingsScreen(onBack: () -> Unit, token: String) {
         }
 
         if (notificationsOn) {
-            SettingsActionRow(
-                title = "اعلان ثابت اتصال",
-                description = "برای دریافت پیام‌ها یک اعلان ثابت و کم‌اهمیت نمایش داده می‌شود؛ از اینجا می‌توانی آن را پنهان کنی."
-            ) {
-                Notifier.createChannels(context)
-                try {
-                    context.startActivity(
-                        Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
-                            .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName)
-                            .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, Notifier.CHANNEL_SERVICE)
-                    )
-                } catch (_: Exception) {
-                }
-            }
+            VText(
+                "وقتی برنامه بسته است، پیام‌های جدید حدوداً هر ۱۵ دقیقه یک‌بار (یا دیرتر، بسته به محدودیت باتری گوشی) بررسی می‌شوند.",
+                11,
+                color = Muted,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp)
+            )
         }
 
         SettingsSectionTitle("نمایش")

@@ -1,6 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- اندروید ۱۵: صفحه برش زیر نوار وضعیت و دکمه‌ها نرود -->
+    <!-- اندروید ۱۵: صفحه‌ها زیر نوار وضعیت و نوار دکمه‌ها نروند -->
+    <style name="Theme.VyroMain" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#FF070A08</item>
+        <item name="android:statusBarColor">#FF101A13</item>
+        <item name="android:navigationBarColor">#FF070A08</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowOptOutEdgeToEdgeEnforcement">true</item>
+    </style>
+
     <style name="Theme.VyroCrop" parent="Theme.AppCompat.Light.NoActionBar">
         <item name="android:windowOptOutEdgeToEdgeEnforcement">true</item>
     </style>
