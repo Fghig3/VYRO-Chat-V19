@@ -584,7 +584,8 @@ private fun VIcon(
         }
 
         if (mirror) {
-            scale(-1f, 1f, pivot = Offset(this.size.width / 2f, this.size.height / 2f)) {
+            val center = Offset(this.size.width / 2f, this.size.height / 2f)
+            withTransform({ scale(-1f, 1f, center) }) {
                 drawIcon()
             }
         } else {
@@ -3145,8 +3146,7 @@ private fun HomeScreen(
                 modifier = Modifier
                     .width(125.dp)
                     .height(48.dp),
-                contentScale = ContentScale.Fit,
-                filterQuality = androidx.compose.ui.graphics.FilterQuality.High
+                contentScale = ContentScale.Fit
             )
 
             Spacer(Modifier.weight(1f))
