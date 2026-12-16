@@ -5,17 +5,13 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
-import android.app.Service
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
 import android.os.Handler
-import android.os.IBinder
 import android.os.Looper
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -24,6 +20,13 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.Person
 import androidx.core.content.ContextCompat
+import androidx.work.Constraints
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.PeriodicWorkRequest
+import androidx.work.WorkManager
+import androidx.work.Worker
+import androidx.work.WorkerParameters
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -33,9 +36,10 @@ import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 // ======================================================================
-//  اعلان پیام‌ها از طریق Gotify
-//  سرور VYRO برای هر پیام جدید به Gotify پیام می‌فرستد؛ این سرویس با یک
-//  WebSocket به Gotify وصل می‌ماند و اعلان را نمایش می‌دهد.
+//  اعلان پیام‌ها از طریق Gotify (بدون اعلان دائمی)
+//  • برنامه باز است: اتصال لحظه‌ای (WebSocket) به Gotify → اعلان فوری
+//  • برنامه به پس‌زمینه رفت: اتصال قطع می‌شود
+//  • برنامه بسته است: WorkManager هر ۱۵ دقیقه (یا دیرتر، بسته به محدودیت باتری) سرور را بررسی می‌کند
 // ======================================================================
 
 /** وضعیت برنامه برای تصمیم‌گیری درباره‌ی نمایش اعلان. */
@@ -119,8 +123,6 @@ internal class PushMessage(
 
 internal object Notifier {
     const val CHANNEL_MESSAGES = "vyro_messages"
-    const val CHANNEL_SERVICE = "vyro_service"
-    const val SERVICE_NOTIFICATION_ID = 2
     private const val SUMMARY_ID = 1
     private const val CHAT_ID_BASE = 1000
     private const val GROUP_KEY = "vyro_chats"
@@ -145,45 +147,6 @@ internal object Notifier {
                 enableVibration(true)
             }
         )
-
-        manager.createNotificationChannel(
-            NotificationChannel(
-                CHANNEL_SERVICE,
-                if (en) "Connection" else "اتصال اعلان‌ها",
-                NotificationManager.IMPORTANCE_MIN
-            ).apply {
-                description = if (en) {
-                    "Keeps VYRO connected to receive messages. You can hide this from system settings."
-                } else {
-                    "VYRO برای دریافت پیام‌ها متصل می‌ماند. می‌توانید این اعلان را از تنظیمات سیستم پنهان کنید."
-                }
-                setShowBadge(false)
-            }
-        )
-    }
-
-    fun serviceNotification(context: Context): Notification {
-        createChannels(context)
-        val en = PushPrefs.language(context) == "en"
-
-        val open = PendingIntent.getActivity(
-            context,
-            0,
-            Intent(context, MainActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        return NotificationCompat.Builder(context, CHANNEL_SERVICE)
-            .setSmallIcon(R.drawable.ic_stat_vyro)
-            .setContentTitle("VYRO Chat")
-            .setContentText(if (en) "Connected to receive messages" else "برای دریافت پیام‌ها متصل است")
-            .setContentIntent(open)
-            .setOngoing(true)
-            .setSilent(true)
-            .setPriority(NotificationCompat.PRIORITY_MIN)
-            .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .build()
     }
 
     private fun bodyFor(context: Context, m: PushMessage): String {
@@ -290,9 +253,7 @@ internal object Notifier {
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 val system = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                val remaining = system.activeNotifications.count {
-                    it.id >= CHAT_ID_BASE && it.id != SERVICE_NOTIFICATION_ID
-                }
+                val remaining = system.activeNotifications.count { it.id >= CHAT_ID_BASE }
                 if (remaining == 0) manager.cancel(SUMMARY_ID)
             }
         } catch (_: Exception) {
@@ -309,10 +270,316 @@ internal object Notifier {
     }
 }
 
-/** مدیریت ثبت‌نام اعلان و روشن/خاموش‌کردن سرویس. */
-internal object PushManager {
+/**
+ * دریافت و نمایش پیام‌های Gotify؛ هم برای اتصال لحظه‌ای و هم برای بررسی دوره‌ای (WorkManager).
+ */
+internal object PushProcessor {
+    private val lock = Any()
 
-    /** بعد از ورود به حساب: حساب اعلان را از سرور می‌گیرد و سرویس را اجرا می‌کند. */
+    val rest: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
+
+    /** یک پیام Gotify را (فقط یک‌بار) اعلان می‌کند و بعد از Gotify پاک می‌کند. */
+    fun handle(context: Context, json: JSONObject, blockingDelete: Boolean = false) {
+        synchronized(lock) {
+            val id = json.optLong("id")
+            val last = PushPrefs.lastMessageId(context)
+
+            if (id in 1..last) {
+                deleteRemote(context, id, blockingDelete)
+                return
+            }
+
+            val vyro = json.optJSONObject("extras")?.optJSONObject("vyro")
+
+            if (vyro != null) {
+                Notifier.show(
+                    context,
+                    PushMessage(
+                        chatId = vyro.optInt("chat_id"),
+                        chatType = vyro.optString("chat_type", "private"),
+                        chatTitle = vyro.optString("chat_title", json.optString("title")),
+                        senderName = vyro.optString("sender_name", json.optString("title")),
+                        msgType = vyro.optString("msg_type", "text"),
+                        text = vyro.optString("text", json.optString("message"))
+                    )
+                )
+            }
+
+            if (id > 0) {
+                PushPrefs.setLastMessageId(context, id)
+                deleteRemote(context, id, blockingDelete)
+            }
+        }
+    }
+
+    private fun authorized(context: Context, path: String): Request.Builder? {
+        val url = PushPrefs.url(context).trimEnd('/')
+        val token = PushPrefs.clientToken(context)
+        if (url.isBlank() || token.isBlank()) return null
+
+        return Request.Builder().url(url + path).header("X-Gotify-Key", token)
+    }
+
+    /** پیام بعد از نمایش از Gotify پاک می‌شود تا دیتابیس آن بزرگ نشود. */
+    fun deleteRemote(context: Context, id: Long, blocking: Boolean = false) {
+        val request = authorized(context, "/message/$id")?.delete()?.build() ?: return
+
+        if (blocking) {
+            try {
+                rest.newCall(request).execute().close()
+            } catch (_: Exception) {
+            }
+        } else {
+            rest.newCall(request).enqueue(object : okhttp3.Callback {
+                override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {}
+                override fun onResponse(call: okhttp3.Call, response: Response) {
+                    response.close()
+                }
+            })
+        }
+    }
+
+    private fun handleBody(context: Context, body: String, blocking: Boolean) {
+        val array = JSONObject(body).optJSONArray("messages") ?: return
+        val items = mutableListOf<JSONObject>()
+
+        for (i in 0 until array.length()) {
+            array.optJSONObject(i)?.let { items.add(it) }
+        }
+
+        items.sortedBy { it.optLong("id") }.forEach { handle(context, it, blocking) }
+    }
+
+    /** پیام‌های جامانده را می‌گیرد (برای WorkManager؛ باید روی ترد پس‌زمینه صدا زده شود). */
+    fun fetchPendingBlocking(context: Context) {
+        val request = authorized(context, "/message?limit=50")?.build() ?: return
+
+        rest.newCall(request).execute().use { response ->
+            if (response.isSuccessful) {
+                handleBody(context, response.body?.string() ?: return, true)
+            }
+        }
+    }
+
+    /** پیام‌های جامانده را می‌گیرد (بعد از برقراری اتصال لحظه‌ای). */
+    fun fetchPendingAsync(context: Context) {
+        val request = authorized(context, "/message?limit=50")?.build() ?: return
+
+        rest.newCall(request).enqueue(object : okhttp3.Callback {
+            override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {}
+
+            override fun onResponse(call: okhttp3.Call, response: Response) {
+                response.use {
+                    try {
+                        if (it.isSuccessful) handleBody(context, it.body?.string() ?: return, false)
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        })
+    }
+}
+
+/**
+ * اتصال لحظه‌ای به Gotify؛ فقط وقتی برنامه روی صفحه است برقرار می‌ماند
+ * (بدون سرویس و بدون اعلان دائمی).
+ */
+internal object PushConnection {
+    private val main = Handler(Looper.getMainLooper())
+    private var appContext: Context? = null
+    private var socket: WebSocket? = null
+    private var active = false
+    private var connecting = false
+    private var backoffMs = 2_000L
+    private var reRegistered = false
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    private val wsClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .pingInterval(30, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+
+    /** روی ترد اصلی صدا زده شود (onStart). */
+    fun start(context: Context) {
+        val app = context.applicationContext
+        if (active || !PushPrefs.shouldRun(app)) return
+
+        appContext = app
+        active = true
+        backoffMs = 2_000L
+        registerNetworkCallback(app)
+        connect()
+    }
+
+    /** روی ترد اصلی صدا زده شود (onStop). */
+    fun stop() {
+        active = false
+        connecting = false
+        main.removeCallbacksAndMessages(null)
+        socket?.cancel()
+        socket = null
+
+        val app = appContext
+        networkCallback?.let {
+            try {
+                (app?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)
+                    ?.unregisterNetworkCallback(it)
+            } catch (_: Exception) {
+            }
+        }
+        networkCallback = null
+    }
+
+    private fun registerNetworkCallback(context: Context) {
+        if (networkCallback != null) return
+
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                // اینترنت برگشت: بدون انتظار دوباره وصل می‌شویم
+                main.post {
+                    if (active && socket == null && !connecting) {
+                        backoffMs = 2_000L
+                        connect()
+                    }
+                }
+            }
+        }
+
+        try {
+            (context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager)
+                .registerDefaultNetworkCallback(callback)
+            networkCallback = callback
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun connect() {
+        val app = appContext ?: return
+        if (!active || socket != null || connecting) return
+
+        val url = PushPrefs.url(app).trimEnd('/')
+        val token = PushPrefs.clientToken(app)
+        if (url.isBlank() || token.isBlank()) return
+
+        connecting = true
+
+        try {
+            val request = Request.Builder()
+                .url(url.replaceFirst("http", "ws") + "/stream")
+                .header("X-Gotify-Key", token)
+                .build()
+
+            socket = wsClient.newWebSocket(request, listener)
+        } catch (_: Exception) {
+            connecting = false
+            scheduleReconnect()
+        }
+    }
+
+    private fun scheduleReconnect() {
+        if (!active) return
+        main.postDelayed({ connect() }, backoffMs)
+        backoffMs = Math.min(backoffMs * 2, 60_000L)
+    }
+
+    private val listener = object : WebSocketListener() {
+        override fun onOpen(webSocket: WebSocket, response: Response) {
+            main.post {
+                connecting = false
+                backoffMs = 2_000L
+            }
+            appContext?.let { PushProcessor.fetchPendingAsync(it) }
+        }
+
+        override fun onMessage(webSocket: WebSocket, text: String) {
+            val app = appContext ?: return
+            try {
+                PushProcessor.handle(app, JSONObject(text))
+            } catch (_: Exception) {
+            }
+        }
+
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            webSocket.close(1000, null)
+        }
+
+        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            main.post {
+                if (socket === webSocket) socket = null
+                connecting = false
+                scheduleReconnect()
+            }
+        }
+
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            val code = response?.code ?: 0
+
+            main.post {
+                if (socket === webSocket) socket = null
+                connecting = false
+
+                if ((code == 401 || code == 403) && !reRegistered) {
+                    // توکن Gotify باطل شده (مثلاً دیتابیس Gotify پاک شده): حساب اعلان از نو ساخته می‌شود
+                    reRegistered = true
+                    reRegister()
+                } else {
+                    scheduleReconnect()
+                }
+            }
+        }
+    }
+
+    private fun reRegister() {
+        val app = appContext ?: return
+        val session = PushPrefs.sessionToken(app)
+        if (session.isBlank()) return
+
+        ApiClient.registerPush(session, true) { result ->
+            result.onSuccess { reg ->
+                PushPrefs.saveRegistration(app, reg.url, reg.clientToken)
+                backoffMs = 2_000L
+                connect()
+            }
+
+            result.onFailure {
+                scheduleReconnect()
+            }
+        }
+    }
+}
+
+/** وقتی برنامه بسته است، هر ۱۵ دقیقه (حداقل بازه‌ی اندروید) پیام‌های جدید را می‌گیرد. */
+class PushWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
+    override fun doWork(): Result {
+        val app = applicationContext
+
+        if (!PushPrefs.shouldRun(app)) return Result.success()
+
+        // برنامه روی صفحه است و اتصال لحظه‌ای کار را انجام می‌دهد
+        if (AppState.appVisible) return Result.success()
+
+        return try {
+            PushProcessor.fetchPendingBlocking(app)
+            Result.success()
+        } catch (_: Exception) {
+            Result.retry()
+        }
+    }
+}
+
+/** مدیریت ثبت‌نام اعلان و روشن/خاموش‌کردن اتصال و بررسی دوره‌ای. */
+internal object PushManager {
+    private const val WORK_NAME = "vyro_push_poll"
+
+    /** بعد از ورود به حساب: حساب اعلان را از سرور می‌گیرد و اعلان‌ها را فعال می‌کند. */
     fun sync(context: Context, sessionToken: String) {
         val app = context.applicationContext
 
@@ -331,8 +598,31 @@ internal object PushManager {
         }
     }
 
+    /** بر اساس تنظیمات: بررسی دوره‌ای را برنامه‌ریزی/لغو می‌کند و اتصال لحظه‌ای را وصل/قطع می‌کند. */
     fun applyState(context: Context) {
-        if (PushPrefs.shouldRun(context)) PushService.start(context) else PushService.stop(context)
+        val app = context.applicationContext
+        val main = Handler(Looper.getMainLooper())
+
+        if (PushPrefs.shouldRun(app)) {
+            val request = PeriodicWorkRequest.Builder(PushWorker::class.java, 15, TimeUnit.MINUTES)
+                .setConstraints(
+                    Constraints.Builder()
+                        .setRequiredNetworkType(NetworkType.CONNECTED)
+                        .build()
+                )
+                .build()
+
+            WorkManager.getInstance(app).enqueueUniquePeriodicWork(
+                WORK_NAME,
+                ExistingPeriodicWorkPolicy.KEEP,
+                request
+            )
+
+            if (AppState.appVisible) main.post { PushConnection.start(app) }
+        } else {
+            WorkManager.getInstance(app).cancelUniqueWork(WORK_NAME)
+            main.post { PushConnection.stop() }
+        }
     }
 
     fun setEnabled(context: Context, sessionToken: String, enabled: Boolean) {
@@ -353,313 +643,9 @@ internal object PushManager {
 
     fun stopAndClear(context: Context) {
         val app = context.applicationContext
-        PushService.stop(app)
+        WorkManager.getInstance(app).cancelUniqueWork(WORK_NAME)
+        Handler(Looper.getMainLooper()).post { PushConnection.stop() }
         PushPrefs.clearRegistration(app)
         Notifier.clearAll(app)
-    }
-}
-
-class PushService : Service() {
-
-    companion object {
-        fun start(context: Context) {
-            try {
-                ContextCompat.startForegroundService(
-                    context,
-                    Intent(context, PushService::class.java)
-                )
-            } catch (_: Exception) {
-                // مثلاً محدودیت شروع سرویس در پس‌زمینه؛ دفعه‌ی بعد که برنامه باز شود دوباره تلاش می‌شود
-            }
-        }
-
-        fun stop(context: Context) {
-            context.stopService(Intent(context, PushService::class.java))
-        }
-    }
-
-    private val main = Handler(Looper.getMainLooper())
-    private var socket: WebSocket? = null
-    private var connecting = false
-    private var stopped = false
-    private var backoffMs = 2_000L
-    private var reRegistered = false
-    private var networkCallback: ConnectivityManager.NetworkCallback? = null
-
-    private val wsClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .pingInterval(30, TimeUnit.SECONDS)
-            .readTimeout(0, TimeUnit.MILLISECONDS)
-            .retryOnConnectionFailure(true)
-            .build()
-    }
-
-    private val restClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
-            .build()
-    }
-
-    override fun onBind(intent: Intent?): IBinder? = null
-
-    override fun onCreate() {
-        super.onCreate()
-        Notifier.createChannels(this)
-    }
-
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val notification = Notifier.serviceNotification(this)
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                Notifier.SERVICE_NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            )
-        } else {
-            startForeground(Notifier.SERVICE_NOTIFICATION_ID, notification)
-        }
-
-        if (!PushPrefs.shouldRun(this)) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
-
-        stopped = false
-        registerNetworkCallback()
-        connect()
-
-        return START_STICKY
-    }
-
-    override fun onDestroy() {
-        stopped = true
-        main.removeCallbacksAndMessages(null)
-        socket?.cancel()
-        socket = null
-
-        networkCallback?.let {
-            try {
-                (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager)
-                    .unregisterNetworkCallback(it)
-            } catch (_: Exception) {
-            }
-        }
-        networkCallback = null
-
-        super.onDestroy()
-    }
-
-    private fun registerNetworkCallback() {
-        if (networkCallback != null) return
-
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                // اینترنت برگشت: بلافاصله و بدون انتظار دوباره وصل می‌شویم
-                main.post {
-                    if (!stopped && socket == null && !connecting) {
-                        backoffMs = 2_000L
-                        connect()
-                    }
-                }
-            }
-        }
-
-        try {
-            (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager)
-                .registerDefaultNetworkCallback(callback)
-            networkCallback = callback
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun connect() {
-        if (stopped || socket != null || connecting) return
-
-        val url = PushPrefs.url(this).trimEnd('/')
-        val token = PushPrefs.clientToken(this)
-
-        if (url.isBlank() || token.isBlank()) {
-            stopSelf()
-            return
-        }
-
-        connecting = true
-
-        try {
-            val request = Request.Builder()
-                .url(url.replaceFirst("http", "ws") + "/stream")
-                .header("X-Gotify-Key", token)
-                .build()
-
-            socket = wsClient.newWebSocket(request, listener)
-        } catch (_: Exception) {
-            connecting = false
-            scheduleReconnect()
-        }
-    }
-
-    private fun scheduleReconnect() {
-        if (stopped) return
-        main.postDelayed({ connect() }, backoffMs)
-        backoffMs = Math.min(backoffMs * 2, 60_000L)
-    }
-
-    private val listener = object : WebSocketListener() {
-        override fun onOpen(webSocket: WebSocket, response: Response) {
-            connecting = false
-            backoffMs = 2_000L
-            fetchMissed()
-        }
-
-        override fun onMessage(webSocket: WebSocket, text: String) {
-            try {
-                handle(JSONObject(text))
-            } catch (_: Exception) {
-            }
-        }
-
-        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-            webSocket.close(1000, null)
-        }
-
-        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-            main.post {
-                socket = null
-                connecting = false
-                scheduleReconnect()
-            }
-        }
-
-        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            val code = response?.code ?: 0
-
-            main.post {
-                socket = null
-                connecting = false
-
-                if ((code == 401 || code == 403) && !reRegistered) {
-                    // توکن Gotify باطل شده (مثلاً دیتابیس Gotify پاک شده): حساب اعلان از نو ساخته می‌شود
-                    reRegistered = true
-                    reRegister()
-                } else {
-                    scheduleReconnect()
-                }
-            }
-        }
-    }
-
-    private fun reRegister() {
-        val session = PushPrefs.sessionToken(this)
-
-        if (session.isBlank()) {
-            stopSelf()
-            return
-        }
-
-        ApiClient.registerPush(session, true) { result ->
-            result.onSuccess { reg ->
-                PushPrefs.saveRegistration(this, reg.url, reg.clientToken)
-                backoffMs = 2_000L
-                connect()
-            }
-
-            result.onFailure {
-                scheduleReconnect()
-            }
-        }
-    }
-
-    /** پیام‌هایی که وقتی گوشی آفلاین بود رسیده‌اند. */
-    private fun fetchMissed() {
-        val url = PushPrefs.url(this).trimEnd('/')
-        val token = PushPrefs.clientToken(this)
-        if (url.isBlank() || token.isBlank()) return
-
-        val request = Request.Builder()
-            .url("$url/message?limit=50")
-            .header("X-Gotify-Key", token)
-            .build()
-
-        restClient.newCall(request).enqueue(object : okhttp3.Callback {
-            override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {}
-
-            override fun onResponse(call: okhttp3.Call, response: Response) {
-                response.use {
-                    try {
-                        val body = it.body?.string() ?: return
-                        val array = JSONObject(body).optJSONArray("messages") ?: return
-                        val items = mutableListOf<JSONObject>()
-                        for (i in 0 until array.length()) {
-                            array.optJSONObject(i)?.let { item -> items.add(item) }
-                        }
-                        items.sortedBy { item -> item.optLong("id") }.forEach { item -> handle(item) }
-                    } catch (_: Exception) {
-                    }
-                }
-            }
-        })
-    }
-
-    private fun handle(json: JSONObject) {
-        val id = json.optLong("id")
-        val last = PushPrefs.lastMessageId(this)
-
-        if (id in 1..last) {
-            deleteRemote(id)
-            return
-        }
-
-        val vyro = json.optJSONObject("extras")?.optJSONObject("vyro")
-
-        if (vyro != null) {
-            Notifier.show(
-                this,
-                PushMessage(
-                    chatId = vyro.optInt("chat_id"),
-                    chatType = vyro.optString("chat_type", "private"),
-                    chatTitle = vyro.optString("chat_title", json.optString("title")),
-                    senderName = vyro.optString("sender_name", json.optString("title")),
-                    msgType = vyro.optString("msg_type", "text"),
-                    text = vyro.optString("text", json.optString("message"))
-                )
-            )
-        }
-
-        if (id > 0) {
-            PushPrefs.setLastMessageId(this, id)
-            deleteRemote(id)
-        }
-    }
-
-    /** پیام بعد از نمایش از Gotify پاک می‌شود تا دیتابیس آن بزرگ نشود. */
-    private fun deleteRemote(id: Long) {
-        val url = PushPrefs.url(this).trimEnd('/')
-        val token = PushPrefs.clientToken(this)
-        if (url.isBlank() || token.isBlank()) return
-
-        val request = Request.Builder()
-            .url("$url/message/$id")
-            .header("X-Gotify-Key", token)
-            .delete()
-            .build()
-
-        restClient.newCall(request).enqueue(object : okhttp3.Callback {
-            override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {}
-            override fun onResponse(call: okhttp3.Call, response: Response) {
-                response.close()
-            }
-        })
-    }
-}
-
-/** بعد از روشن‌شدن گوشی یا به‌روزرسانی برنامه، اتصال اعلان را دوباره برقرار می‌کند. */
-class PushBootReceiver : BroadcastReceiver() {
-    override fun onReceive(context: Context, intent: Intent) {
-        val action = intent.action
-        if (action == Intent.ACTION_BOOT_COMPLETED || action == Intent.ACTION_MY_PACKAGE_REPLACED) {
-            if (PushPrefs.shouldRun(context)) PushService.start(context)
-        }
     }
 }
